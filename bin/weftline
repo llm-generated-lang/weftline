@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec /home/johnny/lang/bin/lisle run "$(cd "$(dirname "$0")" && pwd)/../main.lisle" -- "$@"

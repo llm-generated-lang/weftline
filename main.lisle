@@ -1,0 +1,693 @@
+-- Weftline — a full-screen terminal text editor in Lisle.
+--
+-- Architecture: ONE pure step function `editorStep(state, event)` driven
+-- by the host's `term.session` event loop.  The state is a single record;
+-- every keypress returns a new state plus a complete frame string (ANSI).
+--
+-- File I/O cannot happen inside a pure step function, so Weftline uses a
+-- deferred-write protocol: `main` reads the initial file before the
+-- session starts, and the `eof` event returns an exit *task* (constructed
+-- from the final state — tasks are data) which `io.bind` runs after the
+-- session ends.  Quitting therefore flushes pending saves at session end.
+-- See README.md for the full contract discussion.
+
+-- ======================================================================
+-- part 0: constants
+
+-- keywords colored by the .lisle highlighter
+let kwWords = ["fn", "let", "in", "main", "true", "false", "and", "or",
+               "not", "div", "mod", "pick"]
+
+let helpLines = [
+  " WEFTLINE — keys                                   ",
+  " arrows / home / end / pgup / pgdn   move          ",
+  " type, enter, backspace, delete, tab edit          ",
+  " ctrl-s save      ctrl-w save as     ctrl-n new    ",
+  " ctrl-q quit (asks y/n if unsaved)                 ",
+  " ctrl-f find (enter jumps; n = next)               ",
+  " ctrl-r replace all      ctrl-g goto line          ",
+  " ctrl-k cut line   ctrl-u copy line   ctrl-y paste ",
+  " ctrl-z undo (snapshot stack)                      ",
+  " f1 help   f2 tab width   f3 syntax highlighting   ",
+  " esc closes popups / cancels prompts               ",
+  "                                                   ",
+  " Saves are written when the session ends (eof);    ",
+  " ctrl-s queues the write.  esc here closes this.   "]
+
+-- ======================================================================
+-- part 1: small helpers
+
+fn isDigitCh(c) =
+  let o = codeOf(c) in o >= 48 and o <= 57
+
+fn isAlphaCh(c) =
+  let o = codeOf(c)
+  in (o >= 97 and o <= 122) or (o >= 65 and o <= 90) or o == 95
+
+fn isHSpace(c) =
+  pick(c == " ", true, pick(c == "\t", true, false))
+
+fn member(xs, s) = foldUntil(fn(acc, y) => {stop = y == s, value = y == s},
+                             false, xs)
+
+fn isKw(s) = member(kwWords, s)
+
+fn clampi(x, lo, hi) = pick(x < lo, lo, pick(x > hi, hi, x))
+fn max2(a, b) = pick(a > b, a, b)
+fn min2(a, b) = pick(a < b, a, b)
+
+-- width of one char, tabs expanded to the next tab stop from column i
+fn cellW(c, i, tabw) =
+  pick(c == "\t", tabw - mod(i, tabw), charWidth(c))
+
+-- total display width of s (tabs expanded from column 0)
+fn dispW(s, tabw) =
+  fold(fn(acc, c) => acc + cellW(c, acc, tabw), 0, chars(s))
+
+-- display column (in cells) of char index i within s
+fn colOf(s, i, tabw) = dispW(sub(s, 0, i), tabw)
+
+-- number of leading whitespace chars of s
+fn leadWs(s) =
+  foldUntil(fn(acc, c) =>
+              pick(isHSpace(c), {stop = false, value = acc + 1},
+                                 {stop = true, value = acc}),
+            0, chars(s))
+
+-- total setAt: returns the original list when ix is out of bounds
+-- (eager pick arms call buffer operations with junk states)
+fn safeSetAt(xs, ix, v) =
+  pick(ix < 0 or ix >= len(xs), xs,
+       take(xs, ix) + [v] + drop(xs, ix + 1))
+
+fn stripCR(s) =
+  pick(endsWith(s, "\r"), sub(s, 0, len(s) - 1), s)
+
+fn allDigits(s) =
+  pick(s == "", false, all(chars(s), fn(c) => isDigitCh(c)))
+
+-- ======================================================================
+-- part 2: syntax highlighting — one line -> colored spans
+--
+-- A span is {t = text, k = kind} with kind in "kw" | "str" | "com" |
+-- "num" | "plain".  The line is scanned once by a character fold: a
+-- state machine (code / string / comment) with one pending char so that
+-- `--` is recognized without lookahead.  Escape sequences stay inside
+-- their string span.
+
+fn hlFlush(st) =
+  pick(st.cur == [],
+       st,
+       {st | spans = [{t = fold(fn(s, c) => c + s, "", st.cur),
+                       k = st.k}] + st.spans,
+             cur = []})
+
+fn hlInStr(st, c) =
+  pick(st.esc,
+       {st | cur = [c] + st.cur, esc = false},
+       pick(c == "\\",
+            {st | cur = [c] + st.cur, esc = true},
+            pick(c == "\"",
+                 hlFlush({st | cur = ["\""] + st.cur, mode = "code",
+                               k = "plain"}),
+                 {st | cur = [c] + st.cur})))
+
+-- code mode after the pending "-" question is settled
+fn hlCode2(st, c) =
+  pick(c == "\"",
+       hlFlush({st | mode = "str", k = "str", cur = ["\""], esc = false}),
+       pick(isAlphaCh(c),
+            pick(st.k == "kw", {st | cur = [c] + st.cur},
+                 hlFlush({st | cur = [c] + st.cur, k = "kw"})),
+            pick(isDigitCh(c),
+                 pick(st.k == "num", {st | cur = [c] + st.cur},
+                      hlFlush({st | cur = [c] + st.cur, k = "num"})),
+                 pick(st.k == "plain", {st | cur = [c] + st.cur},
+                      hlFlush({st | cur = [c] + st.cur, k = "plain"})))))
+
+fn hlCode(st, c) =
+  pick(st.pend == "-",
+       pick(c == "-",
+            hlFlush({st | pend = "", mode = "com", k = "com",
+                          cur = ["-", "-"]}),
+            hlCode2({st | pend = "", cur = ["-"] + st.cur}, c)),
+       pick(c == "-",
+            {st | pend = "-"},
+            hlCode2(st, c)))
+
+fn hlStep(st, c) =
+  pick(st.mode == "com",
+       {st | cur = [c] + st.cur},
+       pick(st.mode == "str", hlInStr(st, c), hlCode(st, c)))
+
+fn hlEndFix(st) =
+  hlFlush({st | pend = "", mode = "code", k = "plain"})
+
+fn lineSpans(line) =
+  -- the fold produces the state; extract and reverse the spans
+  let stF = fold(hlStep,
+                 {spans = [], cur = [], k = "plain", mode = "code",
+                  esc = false, pend = ""},
+                 chars(line))
+  in rev(hlEndFix(stF).spans)
+
+fn plainSpans(line) = [{t = line, k = "plain"}]
+
+fn spansFor(line, hi) = pick(hi, lineSpans(line), plainSpans(line))
+
+fn kindSGR(k) =
+  pick(k == "kw", "\e[33m",
+  pick(k == "str", "\e[32m",
+  pick(k == "com", "\e[36m",
+  pick(k == "num", "\e[31m", ""))))
+
+-- ======================================================================
+-- part 3: one visible text row
+--
+-- Spans are flattened to {c, k} cells, then walked with foldUntil:
+-- tabs expand, cells left of `left` are skipped, emission stops when
+-- `right` (exclusive cell column) is reached or the view width is used
+-- up.  Wide chars that would straddle the right edge are dropped whole.
+-- The row is then space-padded to exactly the view width.
+
+fn spanCells(sp) = map(fn(c) => {c = c, k = sp.k}, chars(sp.t))
+
+fn lineCells(line, hi) = concat(map(fn(sp) => spanCells(sp),
+                                    spansFor(line, hi)))
+
+-- SGR to emit when the kind changes to k (plain returns to default fg)
+fn changeSGR(k) = pick(k == "plain", "\e[39m", kindSGR(k))
+
+-- emit one cell: acc = {i, n, out, colr, first}.  w = cell width,
+-- wv = visible width (0 skips).  A color change pushes the SGR just
+-- before the char (out is reversed; the final fold re-reverses).
+fn visEmit(acc, ck, w, wv, left) =
+  pick(wv <= 0,
+       {acc | i = acc.i + w},
+       let sgr = pick(ck.k == acc.colr, "", changeSGR(ck.k))
+       let one = pick(ck.c == "\t", rev(repeat(wv, " ")), [ck.c])
+       let pushed = pick(sgr == "", one, one + [sgr])
+       in {acc | i = acc.i + w,
+                 n = acc.n + wv,
+                 out = pushed + acc.out,
+                 colr = ck.k,
+                 first = pick(acc.first < 0, max2(acc.i, left), acc.first)})
+
+fn visWalk(acc, ck, left, right, tabw) =
+  pick(acc.i >= right,
+       {stop = true, value = acc},
+       let w = cellW(ck.c, acc.i, tabw)
+       let wv = pick(ck.c == "\t",
+                     max2(0, min2(acc.i + w, right) - max2(acc.i, left)),
+                     pick(acc.i >= left,
+                          pick(acc.i + w <= right, w, 0), 0))
+       in {stop = acc.n >= right - left,
+           value = visEmit(acc, ck, w, wv, left)})
+
+fn spaces(n) = pick(n <= 0, "", join(repeat(n, " "), ""))
+
+-- render one buffer line into exactly viewW cells, window [left, left+viewW)
+fn visLine(line, left, vwidth, tabw, hi) =
+  let cells = lineCells(line, hi)
+  let endAcc = foldUntil(fn(acc, ck) => visWalk(acc, ck, left, left + vwidth, tabw),
+                         {i = 0, n = 0, out = [], colr = "plain", first = -1},
+                         cells)
+  let text = fold(fn(s, c) => c + s, "", endAcc.out)
+  let lead = pick(endAcc.first < 0, 0, max2(0, endAcc.first - left))
+  let reset = pick(endAcc.colr == "plain", "", "\e[39m")
+  let pad = max2(0, vwidth - lead - endAcc.n)
+  in spaces(lead) + text + reset + spaces(pad)
+
+-- ======================================================================
+-- part 4: the editor state and buffer operations
+--
+-- State fields: lines, cy, cx, top, left, w, h, dirty, filename, undo,
+-- kill, tabs, highlight, mode, input, prompt, findq, replFrom, replTo,
+-- msg, saveOnExit, pend, errOpen.
+-- Modes: "edit" | "find" | "repl1" | "repl2" | "goto" | "saveas" |
+-- "confirm" | "menu" | "exiting".  pend: "quit" | "new" | "".
+
+fn showi(n) = intToStr(n)
+
+fn initState(w, h) =
+  {lines = [""], cy = 0, cx = 0, top = 0, left = 0, w = w, h = h,
+   dirty = false, filename = "", undo = [], kill = [], tabs = 4,
+   highlight = true, mode = "edit", input = "", prompt = "", findq = "",
+   replFrom = "", replTo = "", msg = "", saveOnExit = false, pend = "",
+   errOpen = "", stopReq = false}
+
+fn viewH(st) = max2(1, st.h - 1)
+fn viewW(st) = max2(1, st.w)
+fn curLine(st) = atOr(st.lines, st.cy, "")
+
+fn bufferText(st) =
+  pick(len(st.lines) == 0, "", join(st.lines, "\n") + "\n")
+
+fn snapOf(st) = {lines = st.lines, cy = st.cy, cx = st.cx, top = st.top}
+
+-- snapshot the buffer before a modifying operation (undo stack, cap 200)
+fn pushSnap(st) = {st | undo = take([snapOf(st)] + st.undo, 200)}
+
+-- keep cursor inside the window vertically / horizontally
+fn fitV(st) =
+  let vh = viewH(st)
+  in {st | top = pick(st.cy < st.top, st.cy,
+           pick(st.cy > st.top + vh - 1, max2(0, st.cy - vh + 1), st.top))}
+
+fn fitH(st) =
+  let d = colOf(curLine(st), st.cx, st.tabs)
+  let vw = viewW(st)
+  in {st | left = pick(d < st.left, d,
+           pick(d > st.left + vw - 2, max2(0, d - vw + 2), st.left))}
+
+fn fit(st) = fitH(fitV(st))
+
+fn clampCy(st) = {st | cy = clampi(st.cy, 0, max2(0, len(st.lines) - 1))}
+fn clampCx(st) = {st | cx = clampi(st.cx, 0, len(curLine(st)))}
+
+-- insert a string at the cursor
+fn insertStr(st, s) =
+  let st1 = pushSnap(st)
+  let line = curLine(st1)
+  in fitH({st1 | lines = safeSetAt(st1.lines, st1.cy,
+                     sub(line, 0, st1.cx) + s + sub(line, st1.cx, len(line))),
+                cx = st1.cx + len(s), dirty = true})
+
+-- enter with auto-indent: copy the current line's leading whitespace
+fn doEnter(st) =
+  let st1 = pushSnap(st)
+  let line = curLine(st1)
+  let ind = sub(line, 0, leadWs(line))
+  let head = sub(line, 0, st1.cx)
+  let tail = sub(line, st1.cx, len(line))
+  let lines2 = safeSetAt(st1.lines, st1.cy, head)
+  in fit({st1 | lines = take(lines2, st1.cy + 1) + [ind + tail]
+                     + drop(lines2, st1.cy + 1),
+                cy = st1.cy + 1, cx = len(ind), dirty = true})
+
+fn doBackspace(st) =
+  pick(st.cx > 0,
+       let stA = pushSnap(st)
+       let lineA = curLine(stA)
+       in fitH({stA | lines = safeSetAt(stA.lines, stA.cy,
+                          sub(lineA, 0, stA.cx - 1) + sub(lineA, stA.cx, len(lineA))),
+                     cx = stA.cx - 1, dirty = true}),
+       pick(st.cy > 0,
+            let stB = pushSnap(st)
+            let prevB = atOr(stB.lines, stB.cy - 1, "")
+            let lineB = curLine(stB)
+            let linesB = safeSetAt(stB.lines, stB.cy - 1, prevB + lineB)
+            in fit({stB | lines = take(linesB, stB.cy) + drop(linesB, stB.cy + 1),
+                          cy = stB.cy - 1, cx = len(prevB), dirty = true}),
+            st))
+
+fn doDelete(st) =
+  let line = curLine(st)
+  in pick(st.cx < len(line),
+          let stC = pushSnap(st)
+          in fitH({stC | lines = safeSetAt(stC.lines, stC.cy,
+                             sub(line, 0, stC.cx) + sub(line, stC.cx + 1, len(line))),
+                         dirty = true}),
+          pick(st.cy < len(st.lines) - 1,
+               let stD = pushSnap(st)
+               let nxt = atOr(stD.lines, stD.cy + 1, "")
+               let linesD = safeSetAt(stD.lines, stD.cy, line + nxt)
+               in fit({stD | lines = take(linesD, stD.cy + 1) + drop(linesD, stD.cy + 2),
+                             dirty = true}),
+               st))
+
+-- tab key: spaces up to the next tab stop
+fn doTab(st) =
+  let d = colOf(curLine(st), st.cx, st.tabs)
+  in insertStr(st, join(repeat(st.tabs - mod(d, st.tabs), " "), ""))
+
+fn doLeft(st) = fitH(clampCx({st | cx = st.cx - 1}))
+fn doRight(st) = fitH(clampCx({st | cx = st.cx + 1}))
+fn doUp(st) = fit(clampCx(clampCy({st | cy = st.cy - 1})))
+fn doDown(st) = fit(clampCx(clampCy({st | cy = st.cy + 1})))
+fn doHome(st) = fitH({st | cx = 0})
+fn doEnd(st) = fitH({st | cx = len(curLine(st))})
+fn doPgUp(st) = fit(clampCx(clampCy({st | cy = st.cy - (viewH(st) - 1)})))
+fn doPgDn(st) = fit(clampCx(clampCy({st | cy = st.cy + (viewH(st) - 1)})))
+
+fn doUndo(st) =
+  pick(st.undo == [],
+       {st | msg = "nothing to undo"},
+       let u = atOr(st.undo, 0, snapOf(st))
+       in fit({st | lines = u.lines, cy = u.cy, cx = u.cx, top = u.top,
+                   undo = drop(st.undo, 1), dirty = true, msg = "undone"}))
+
+-- line kill ring -------------------------------------------------------
+fn doCut(st) =
+  let st1 = pushSnap(st)
+  let killed = {st1 | kill = take([curLine(st1)] + st1.kill, 60)}
+  in pick(len(st1.lines) > 1,
+          fit({killed | lines = take(st1.lines, st1.cy)
+                             + drop(st1.lines, st1.cy + 1),
+                        cx = 0, dirty = true, msg = "line cut"}),
+          fit({killed | lines = [""], cx = 0, dirty = true, msg = "line cut"}))
+
+fn doCopy(st) =
+  {st | kill = take([curLine(st)] + st.kill, 60), msg = "line copied"}
+
+fn doPaste(st) =
+  let st1 = pushSnap(st)
+  in fit({st1 | lines = take(st1.lines, st1.cy + 1)
+                      + [atOr(st1.kill, 0, "")]
+                      + drop(st1.lines, st1.cy + 1),
+                cy = st1.cy + 1, cx = 0, dirty = true})
+
+-- search ---------------------------------------------------------------
+-- first index >= fromIdx where line contains q (-1 if none)
+fn findInLine(line, q, fromIdx) =
+  foldUntil(fn(acc, j) =>
+              pick(sub(line, j, j + len(q)) == q,
+                   {stop = true, value = j}, {stop = false, value = acc}),
+            -1, range(max2(0, fromIdx), max2(0, len(line) - len(q) + 1)))
+
+-- search all lines starting at (sy, sx), wrapping; ahead = 1 skips a
+-- match that starts at the cursor (find-next)
+fn findFrom(lines, sy, sx, q, ahead) =
+  let order = drop(lines, sy) + take(lines, sy)
+  let n = len(lines)
+  in foldUntil(fn(acc, line) =>
+        let j = findInLine(line, q, pick(acc.i == 0, sx + ahead, 0))
+        in pick(j >= 0,
+                {stop = true, value = {fy = mod(sy + acc.i, n), fx = j}},
+                {stop = false, value = {i = acc.i + 1, fy = -1, fx = 0}}),
+      {i = 0, fy = -1, fx = 0}, order)
+
+fn doFindJump(st, q, ahead) =
+  pick(q == "" or len(st.lines) == 0,
+       {st | msg = "empty search"},
+       let r = findFrom(st.lines, st.cy, st.cx, q, ahead)
+       in pick(r.fy < 0,
+               {st | msg = "not found: " + q},
+               fit({st | cy = r.fy, cx = r.fx, msg = "found"})))
+
+-- replace-all ----------------------------------------------------------
+fn countFrom(line, q, from) =
+  foldUntil(fn(acc, j) =>
+              pick(sub(line, j, j + len(q)) == q,
+                   {stop = true, value = acc + 1},
+                   {stop = false, value = acc}),
+            0, range(from, max2(from, len(line) - len(q) + 1)))
+
+fn countHits(line, q) =
+  pick(q == "", 0, countFrom(line, q, 0))
+
+-- total replace: works for any inputs (empty target returns s)
+fn safeReplace(s, from, to) =
+  let flen = len(from)
+  in pick(flen == 0, s,
+          let r = fold(fn(acc, i) =>
+                         pick(acc.skip > 0,
+                              {skip = acc.skip - 1, out = acc.out},
+                              pick(sub(s, i, i + flen) == from,
+                                   {skip = flen - 1, out = acc.out + to},
+                                   {skip = 0, out = acc.out + sub(s, i, i + 1)})),
+                       {skip = 0, out = ""},
+                       range(0, len(s)))
+          in r.out)
+
+fn doReplace(st) =
+  let st1 = pushSnap(st)
+  let hits = sum(map(fn(l) => countHits(l, st1.replFrom), st1.lines))
+  let newLines = map(fn(l) => safeReplace(l, st1.replFrom, st1.replTo),
+                     st1.lines)
+  in {st1 | lines = newLines,
+            dirty = true,
+            msg = "replaced " + showi(hits) + " occurrence(s)"}
+
+-- goto -----------------------------------------------------------------
+fn doGoto(st) =
+  let r = strToInt(st.input)
+  in pick(r.ok,
+          fit({st | cy = clampi(unwrapOr(r, 1) - 1, 0, max2(0, len(st.lines) - 1)),
+                    cx = 0}),
+          {st | msg = "not a line number: " + st.input})
+
+-- file ops (writes are queued; the eof handler builds the task) --------
+fn doSave(st) =
+  pick(st.filename == "",
+       {st | mode = "saveas", input = "", prompt = "save as: ", pend = ""},
+       {st | saveOnExit = true, dirty = false, mode = "edit",
+             msg = "saved (writes at exit): " + st.filename})
+
+fn doSaveAs(st) =
+  {st | mode = "saveas", input = "", prompt = "save as: ", pend = ""}
+
+fn doSaveAsDone(st) =
+  pick(st.input == "",
+       {st | msg = "no filename"},
+       {st | filename = st.input, saveOnExit = true, dirty = false,
+             mode = pick(st.pend == "quit", "exiting", "edit"),
+             msg = pick(st.pend == "quit", "saved (writes at exit)",
+                        "saved (writes at exit): " + st.input)})
+
+fn doNew(st) =
+  {st | lines = [""], cy = 0, cx = 0, top = 0, left = 0, dirty = false,
+        filename = "", undo = [], saveOnExit = false, mode = "edit",
+        msg = "new buffer"}
+
+-- prompts and confirmations -------------------------------------------
+fn startFind(st) = {st | mode = "find", input = "", prompt = "find: "}
+fn startRepl(st) = {st | mode = "repl1", input = "", prompt = "replace: ",
+                          pend = ""}
+fn startGoto(st) = {st | mode = "goto", input = "", prompt = "goto line: "}
+
+fn promptCh(st, c) = {st | input = st.input + c}
+
+fn promptBack(st) =
+  pick(st.input == "", st,
+       {st | input = sub(st.input, 0, len(st.input) - 1)})
+
+fn promptCommit(st) =
+  pick(st.mode == "find",
+       doFindJump({st | findq = st.input, mode = "edit"}, st.input, 0),
+  pick(st.mode == "repl1",
+       pick(st.input == "", {st | mode = "edit", msg = "replace cancelled"},
+            {st | replFrom = st.input, mode = "repl2", input = "",
+                  prompt = "with: "}),
+  pick(st.mode == "repl2", doReplace({st | replTo = st.input, mode = "edit"}),
+  pick(st.mode == "goto", doGoto({st | mode = "edit"}),
+       doSaveAsDone(st)))))
+
+fn confirmYes(st) =
+  pick(st.pend == "new", doNew(st),
+       pick(st.filename == "",
+            {st | mode = "saveas", input = "", prompt = "save as: ",
+                  pend = "quit"},
+            {st | saveOnExit = true, dirty = false, mode = "exiting",
+                  stopReq = true, msg = "saved (writes at exit)"}))
+
+fn confirmNo(st) =
+  pick(st.pend == "new", {st | mode = "edit", msg = "cancelled"},
+       {st | saveOnExit = false, dirty = false, mode = "exiting",
+             stopReq = true, msg = "exit without saving"})
+
+fn askQuit(st) =
+  pick(st.dirty,
+       {st | mode = "confirm", prompt = "save changes? (y/n)", input = "",
+             pend = "quit"},
+       pick(st.saveOnExit,
+            {st | mode = "exiting", msg = "saved (writes at exit)"},
+            {st | stopReq = true}))
+
+fn askNew(st) =
+  pick(st.dirty,
+       {st | mode = "confirm", prompt = "discard changes? (y/n)", input = "",
+             pend = "new"},
+       doNew(st))
+
+-- settings toggles -----------------------------------------------------
+fn toggleTabs(st) =
+  {st | tabs = pick(st.tabs == 2, 4, pick(st.tabs == 4, 8, 2)),
+        msg = "tab width: " + showi(pick(st.tabs == 2, 4,
+                                          pick(st.tabs == 4, 8, 2)))}
+
+fn toggleHi(st) =
+  {st | highlight = pick(st.highlight, false, true),
+        msg = pick(st.highlight, "highlight off", "highlight on")}
+
+fn closeMenu(st) = {st | mode = "edit", msg = ""}
+
+-- ======================================================================
+-- part 5: key dispatch
+--
+-- Events with `name` are specials (arrows, ctrl-*, f1..); events with
+-- `ch` are printable characters.  Unknown keys fall through to no-ops,
+-- so no input can crash the editor.
+
+fn editKey(st, name) =
+  pick(name == "ctrl-q", askQuit(st),
+  pick(name == "ctrl-s", doSave(st),
+  pick(name == "ctrl-w", doSaveAs(st),
+  pick(name == "ctrl-n", askNew(st),
+  pick(name == "ctrl-f", startFind(st),
+  pick(name == "ctrl-r", startRepl(st),
+  pick(name == "ctrl-g", startGoto(st),
+  pick(name == "ctrl-k", doCut(st),
+  pick(name == "ctrl-u", doCopy(st),
+  pick(name == "ctrl-y", doPaste(st),
+  pick(name == "ctrl-z", doUndo(st),
+  pick(name == "f1", {st | mode = "menu", msg = "f2 tab width, f3 highlight, esc close"},
+  pick(name == "f2", toggleTabs(st),
+  pick(name == "f3", toggleHi(st),
+  pick(name == "left", doLeft(st),
+  pick(name == "right", doRight(st),
+  pick(name == "up", doUp(st),
+  pick(name == "down", doDown(st),
+  pick(name == "home", doHome(st),
+  pick(name == "end", doEnd(st),
+  pick(name == "pgup", doPgUp(st),
+  pick(name == "pgdn", doPgDn(st),
+  pick(name == "enter", doEnter(st),
+  pick(name == "backspace", doBackspace(st),
+  pick(name == "delete", doDelete(st),
+  pick(name == "tab", doTab(st),
+  pick(name == "esc", {st | findq = "", msg = "search cleared"},
+       st)))))))))))))))))))))))))))
+
+fn promptName(st, name) =
+  pick(name == "enter", promptCommit(st),
+  pick(name == "backspace", promptBack(st),
+  pick(name == "esc", {st | mode = "edit", msg = "cancelled"},
+       st)))
+
+fn confirmName(st, name) =
+  pick(name == "enter", confirmNo(st),
+  pick(name == "esc", {st | mode = "edit", msg = "cancelled"},
+       st))
+
+fn menuName(st, name) =
+  pick(name == "f1" or name == "esc", closeMenu(st),
+  pick(name == "f2", toggleTabs(st),
+  pick(name == "f3", toggleHi(st),
+       {st | mode = "edit"})))
+
+fn dispatchName(st, name) =
+  pick(st.mode == "edit", editKey(st, name),
+  pick(st.mode == "find", promptName(st, name),
+  pick(st.mode == "repl1", promptName(st, name),
+  pick(st.mode == "repl2", promptName(st, name),
+  pick(st.mode == "goto", promptName(st, name),
+  pick(st.mode == "saveas", promptName(st, name),
+  pick(st.mode == "confirm", confirmName(st, name),
+  pick(st.mode == "menu", menuName(st, name),
+       st))))))))
+
+fn dispatchCh(st, ch) =
+  pick(st.mode == "edit",
+       pick(st.findq != "" and ch == "n",
+            doFindJump(st, st.findq, 1),
+            insertStr(st, ch)),
+  pick(st.mode == "menu", closeMenu(st),
+  pick(st.mode == "confirm",
+       pick(ch == "y" or ch == "Y", confirmYes(st),
+       pick(ch == "n" or ch == "N", confirmNo(st), st)),
+  pick(st.mode == "exiting", st,
+       promptCh(st, ch)))))
+
+fn keyEvent(st, ev) =
+  let name = get(ev, "name", "")
+  in pick(name != "",
+          dispatchName(st, name),
+          dispatchCh(st, get(ev, "ch", "")))
+
+-- ======================================================================
+-- part 5b: the frame renderer
+
+fn lineTag(y, st) =
+  pick(y == st.cy, "\e[7m", "")
+
+fn renderTextRow(y, st) =
+  let li = st.top + y
+  in pick(li >= len(st.lines), spaces(viewW(st)) + "\e[0m",
+          "\e[7m" + showi(mod(li + 1, 10000)) + spaces(3) + "\e[0m"
+          + visLine(atOr(st.lines, li, ""), st.left, max2(1, viewW(st) - 4),
+                    st.tabs, st.highlight)
+          + "\e[0m\e[K")
+
+fn statusBar(st) =
+  let flag = pick(st.dirty, " [modified]", "")
+  let mode = pick(st.mode == "edit", "",
+                  pick(st.mode == "menu", " [help]",
+                       pick(st.mode == "confirm", " " + st.prompt,
+                            " " + st.prompt + st.input)))
+  let msg = pick(st.msg == "", "", "  " + st.msg)
+  " " + st.filename + flag + mode + msg
+  + spaces(max2(0, viewW(st) - len(st.filename) - len(flag) - len(mode)
+                   - len(msg) - 7))
+  + showi(st.cy + 1) + ":" + showi(st.cx + 1) + " \e[K"
+
+fn menuRows(st) =
+  join(helpLines, "\e[K\r\n") + "\e[K"
+
+fn render(st) =
+  let rows = map(fn(y) => renderTextRow(y, st), range(0, viewH(st)))
+  let body = join(rows, "\r\n")
+  let bar = statusBar(st)
+  in "\e[H" + body
+     + pick(st.mode == "menu",
+            "\r\n" + menuRows(st) + "\r\n" + bar,
+            "\r\n" + bar)
+
+-- ======================================================================
+-- part 6: the step function and main
+--
+-- The eof event returns the EXIT TASK as the session's final value;
+-- main's io.bind then runs it.  This is the only file-write channel a
+-- pure step function has (tasks are data; nothing executes them inside
+-- a session).
+
+fn exitTask(st) =
+  io.seq(io.eprint("DBG file=" + show(st.filename) + " save=" + show(st.saveOnExit)
+                   + " buf=" + show(bufferText(st))),
+  pick(st.saveOnExit,
+       io.bind(io.writeFile(st.filename, bufferText(st), true),
+               fn(r) => pick(r.ok,
+                             io.pure(0),
+                             io.seq(io.eprint("weftline: save failed: "
+                                              + r.error),
+                                    io.pure(1)))),
+       io.pure(0)))
+
+fn editorStep(st, ev) =
+  pick(ev.kind == "start",
+       let stS = fit({st | w = get(ev, "w", 80), h = get(ev, "h", 24)})
+       in {state = stS, stop = false, out = "\e[2J" + render(stS)},
+  pick(ev.kind == "resize",
+       let stR = fit({st | w = get(ev, "w", st.w), h = get(ev, "h", st.h)})
+       in {state = stR, stop = false, out = "\e[2J" + render(stR)},
+  pick(ev.kind == "eof",
+       {state = exitTask(st), stop = true, out = ""},
+  pick(ev.kind == "key",
+       let stK = keyEvent({st | msg = "", stopReq = false}, ev)
+       in pick(stK.stopReq,
+               {state = exitTask(stK), stop = true, out = render(stK)},
+               {state = stK, stop = false, out = render(stK)}),
+       {state = st, stop = false, out = ""}))))
+
+-- initial load: the file (if any) is read BEFORE the session starts
+fn withFile(name, r) =
+  let base = initState(80, 24)
+  in pick(r.ok,
+          let ls = map(stripCR, splitLines(r.value))
+          in fit({base | filename = name,
+                         msg = pick(ls == [], "empty file",
+                                    showi(len(ls)) + " lines"),
+                         lines = pick(ls == [], [""], ls)}),
+          {base | filename = name, msg = "open failed: " + r.error})
+
+fn openInit(name) =
+  pick(name == "",
+       io.pure(initState(80, 24)),
+       io.bind(io.readFile(name),
+               fn(r) => io.pure(withFile(name, r))))
+
+main =
+  io.bind(openInit(atOr(io.args, 0, "")),
+          fn(st) => io.bind(term.session(editorStep, st),
+                            fn(fin) => pick(typeOf(fin) == "task", fin,
+                                            io.pure(0))))
